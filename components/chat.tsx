@@ -71,7 +71,9 @@ import { PlanBlock, PlanPopup, latestTree } from "@/components/plan-block";
 import { PlanMarginalia, planExists } from "@/components/plan-window";
 import { MermaidOverlay, SessionMermaidContext, type SessionImage } from "@/components/session-overlay";
 import { AbortTurnDialog, type AbortMode } from "@/components/abort-turn-dialog";
-import { ArrowRightIcon, DumbbellIcon, MessageCircleQuestionIcon, WaypointsIcon } from "lucide-react";
+import { RewindDialog, type RewindMode } from "@/components/rewind-dialog";
+import { PathInput } from "@/components/path-input";
+import { ArrowRightIcon, DumbbellIcon, MessageCircleQuestionIcon, PencilIcon, RotateCcwIcon, WaypointsIcon } from "lucide-react";
 import type { PlanBlockData } from "@/src/core";
 import { QuestionDock } from "@/components/question-dock";
 import { PluginQuestionDock } from "./plugin-question-dock";
@@ -1175,6 +1177,104 @@ export function Chat({
 		continueIfOwed(record.messages);
 	}, [readRecord, continueIfOwed]);
 
+	type RewindDraftImage = { type: "image"; data: string; mimeType: string };
+	const [editingMessage, setEditingMessage] = useState<{
+		id: string;
+		draft: string;
+		images: RewindDraftImage[];
+		hasLater: boolean;
+		error: string | null;
+	} | null>(null);
+	const [pendingRewind, setPendingRewind] = useState<{
+		mode: RewindMode;
+		messageId: string;
+		text: string;
+		images: RewindDraftImage[];
+		hasLater: boolean;
+	} | null>(null);
+	const [rewindBusy, setRewindBusy] = useState(false);
+	const [rewindError, setRewindError] = useState<string | null>(null);
+
+	const canRewind = !busy && !compacting && reconciliation === "ready" && !submissionRunner.occupied;
+
+	const executeRewind = useCallback(async (target: {
+		mode: RewindMode;
+		messageId: string;
+		text: string;
+		images: RewindDraftImage[];
+	}): Promise<boolean> => {
+		if (target.mode === "edit") {
+			if (zeroKeys) { setSetupOpen(true); return false; }
+			if (selectedModelUnavailable(catalogRef.current, selectedModel)) { openModelPicker(); return false; }
+		}
+		setRewindBusy(true);
+		setRewindError(null);
+		try {
+			const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/rewind`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ messageId: target.messageId }),
+			});
+			const payload = (await res.json().catch(() => null)) as { error?: string; revertedText?: string } | null;
+			if (!res.ok) {
+				const msg = payload?.error || "Could not rewind this message.";
+				setRewindError(msg);
+				setEditingMessage((prev) => (prev && prev.id === target.messageId ? { ...prev, error: msg } : prev));
+				return false;
+			}
+			clearError();
+			setPendingRewind(null);
+			setEditingMessage(null);
+			if (target.mode === "revert") {
+				await syncFromServer();
+				applyText(payload?.revertedText ?? target.text);
+				requestAnimationFrame(() => composerInputRef.current?.focus());
+				return true;
+			}
+			const record = await readRecord().catch(() => undefined);
+			if (record) {
+				if (Array.isArray(record.turns)) setTurns(record.turns);
+				setPricing(record.pricing);
+			}
+			await send({
+				type: "text",
+				text: target.text.trim(),
+				...(target.images.length ? { images: target.images.map((image) => ({ ...image })) } : {}),
+			});
+			return true;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Could not rewind this message.";
+			setRewindError(msg);
+			setEditingMessage((prev) => (prev && prev.id === target.messageId ? { ...prev, error: msg } : prev));
+			return false;
+		} finally {
+			setRewindBusy(false);
+		}
+	}, [applyText, chatId, clearError, readRecord, selectedModel, send, syncFromServer, zeroKeys]);
+
+	const submitEditedMessage = useCallback(() => {
+		if (!editingMessage || !canRewind || rewindBusy) return;
+		const trimmed = editingMessage.draft.trim();
+		if (!trimmed && editingMessage.images.length === 0) return;
+		if (editingMessage.hasLater) {
+			setRewindError(null);
+			setPendingRewind({
+				mode: "edit",
+				messageId: editingMessage.id,
+				text: trimmed,
+				images: editingMessage.images,
+				hasLater: true,
+			});
+			return;
+		}
+		void executeRewind({
+			mode: "edit",
+			messageId: editingMessage.id,
+			text: trimmed,
+			images: editingMessage.images,
+		});
+	}, [canRewind, editingMessage, executeRewind, rewindBusy]);
+
 	// The settled terminal's other half (stream-reattach wave): the
 	// transport resolved turn-settled — no turn running, the record is
 	// current. Drop the fallback busy state and adopt the record (its
@@ -1865,7 +1965,7 @@ export function Chat({
 									teachStepIndex(m.parts) === -1 ? (
 										<PhaseDivider key={`teach-${m.id || `m-${mi}`}`} phase="teach" />
 									) : null}
-									{m.role === "user" ? (
+									{m.role === "user" ? (() => {
 										/* THE DOCUMENT ROW (owner round, 2026-10-05): no right-aligned
 										    bubble — the transcript reads as a document. User text is a
 										    full-width quote block: muted "You" label, muted rail,
@@ -1875,28 +1975,125 @@ export function Chat({
 										    User text renders plain — the model's LaTeX pipeline is not
 										    applied to learner-authored text ($ stays $, no surprises).
 										    Rendered WITHOUT the Message wrapper — that is the bubble. */
+										const userText = m.parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+										const userImages = m.parts.filter((part) => part.type === "image").map((part) => ({ type: "image" as const, data: part.data as string, mimeType: part.mimeType as string }));
+										const isPersistedUser = typeof m.id === "string" && m.id.length > 0 && !m.id.startsWith("c_");
+										const isEditingThis = editingMessage?.id === m.id;
+										const nativeIdx = nativeMessages.findIndex((nm) => nm.id === m.id);
+										const hasLater = nativeIdx >= 0 ? nativeIdx < nativeMessages.length - 1 : mi < messages.length - 1;
+										return (
 											<div
-										data-testid="user-message"
-										data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}
-										/* THE DOCUMENT, ALL-IN (owner rounds two+three, 2026-10-07):
-										    no chat side — the user message is a full-width card-color
-										    BAND, the IDENTICAL geometry as the thinking rows: 5px band
-										    padding, the left gap matches it, the rail fills the 3ch
-										    inset (the band is the authorship mark against the agent's
-										    transparent prose). The "You" label stays — one register
-										    with the thinking labels. */
-										className="my-2 w-full border-l-[calc(3ch-14px)] border-muted-foreground/30 bg-card py-1 pl-[14px] pr-4 font-ui text-xs"
-									>
+												data-testid="user-message"
+												data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}
+												/* THE DOCUMENT, ALL-IN (owner rounds two+three, 2026-10-07):
+												    no chat side — the user message is a full-width card-color
+												    BAND, the IDENTICAL geometry as the thinking rows: 5px band
+												    padding, the left gap matches it, the rail fills the 3ch
+												    inset (the band is the authorship mark against the agent's
+												    transparent prose). The "You" label stays — one register
+												    with the thinking labels. */
+												className="group/user my-2 w-full border-l-[calc(3ch-14px)] border-muted-foreground/30 bg-card py-1 pl-[14px] pr-4 font-ui text-xs"
+											>
 												{/* The rail GROUPS (owner round 4, 2026-10-05): the YOU heading
 												    sits INSIDE the rail, same mono-xs register and same 1ch
 												    rail as the thinking rows — one quote geometry. */}
-												<div className="font-medium uppercase tracking-wide text-muted-foreground">You</div>
-												<div dir="auto" className="lh-prose whitespace-pre-wrap text-foreground">
-													<PathText text={m.parts.filter((p) => p.type === "text").map((p) => p.text).join("\n")} />
+												<div className="flex items-center justify-between gap-2">
+													<div className="font-medium uppercase tracking-wide text-muted-foreground">You</div>
+													{canRewind && isPersistedUser && !isEditingThis && (
+														<div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100 group-focus-within/user:opacity-100">
+															<button
+																type="button"
+																data-testid="user-message-edit"
+																aria-label="Edit message"
+																title="Edit & resend"
+																onClick={(e) => {
+																	blurAfterPointerClick(e);
+																	setRewindError(null);
+																	setEditingMessage({ id: m.id, draft: userText, images: userImages, hasLater, error: null });
+																}}
+																className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
+															>
+																<PencilIcon className="h-3 w-3" />
+																<span>Edit</span>
+															</button>
+															<button
+																type="button"
+																data-testid="user-message-revert"
+																aria-label="Revert to before this message"
+																title="Revert to composer"
+																onClick={(e) => {
+																	blurAfterPointerClick(e);
+																	setRewindError(null);
+																	setPendingRewind({ mode: "revert", messageId: m.id, text: userText, images: userImages, hasLater });
+																}}
+																className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
+															>
+																<RotateCcwIcon className="h-3 w-3" />
+																<span>Revert</span>
+															</button>
+														</div>
+													)}
 												</div>
-												<SubmittedImages images={m.parts.filter((part) => part.type === "image").map(part => ({ type: "image" as const, data: part.data as string, mimeType: part.mimeType as string }))} />
+												{isEditingThis && editingMessage ? (
+													<div className="mt-1.5 space-y-2" data-testid="user-message-editor">
+														<PathInput
+															dir="auto"
+															value={editingMessage.draft}
+															autoFocus
+															onValueChange={(next) => setEditingMessage((prev) => (prev && prev.id === m.id ? { ...prev, draft: next, error: null } : prev))}
+															onKeyDown={(e) => {
+																if (e.key === "Escape") {
+																	controller?.claimEscape(e);
+																	e.preventDefault();
+																	e.stopPropagation();
+																	setEditingMessage(null);
+																	return;
+																}
+																if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+																	e.preventDefault();
+																	submitEditedMessage();
+																}
+															}}
+															className="lh-prose max-h-60 min-h-[2.25rem] w-full overflow-y-auto whitespace-pre-wrap break-words rounded-sm border border-border bg-background/70 px-2 py-1.5 text-foreground outline-none focus-within:border-muted-foreground/50"
+														/>
+														<SubmittedImages images={userImages} />
+														{editingMessage.error && (
+															<p className="text-xs text-destructive" data-testid="user-message-edit-error">
+																{editingMessage.error}
+															</p>
+														)}
+														<div className="flex items-center justify-end gap-2">
+															<button
+																type="button"
+																data-testid="user-message-edit-cancel"
+																disabled={rewindBusy}
+																onClick={() => setEditingMessage(null)}
+																className="rounded-sm px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+															>
+																Cancel
+															</button>
+															<button
+																type="button"
+																data-testid="user-message-edit-save"
+																disabled={!canRewind || rewindBusy || (!editingMessage.draft.trim() && editingMessage.images.length === 0)}
+																onClick={submitEditedMessage}
+																className="rounded-sm border border-border bg-accent px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent/80 disabled:opacity-50"
+															>
+																{rewindBusy ? "Sending…" : "Save & Resend"}
+															</button>
+														</div>
+													</div>
+												) : (
+													<>
+														<div dir="auto" className="lh-prose whitespace-pre-wrap text-foreground">
+															<PathText text={userText} />
+														</div>
+														<SubmittedImages images={userImages} />
+													</>
+												)}
 											</div>
-									) : (
+										);
+									})() : (
 									<Message from="assistant" className="max-w-full" data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}>
 									<MessageContent className="w-full">
 											{m.parts.map((part, pi) => {
@@ -2243,6 +2440,25 @@ export function Chat({
 				)}
 				</SurfaceRegion>
 				<AbortTurnDialog mode={abortAsk} onClose={closeAbortAsk} onConfirm={confirmAbort} busy={busy} />
+				<RewindDialog
+					state={pendingRewind ? { mode: pendingRewind.mode, hasLater: pendingRewind.hasLater, hasImages: pendingRewind.images.length > 0 } : null}
+					busy={rewindBusy}
+					error={rewindError}
+					onClose={() => {
+						if (rewindBusy) return;
+						setPendingRewind(null);
+						setRewindError(null);
+					}}
+					onConfirm={() => {
+						if (!pendingRewind || rewindBusy) return;
+						void executeRewind({
+							mode: pendingRewind.mode,
+							messageId: pendingRewind.messageId,
+							text: pendingRewind.text,
+							images: pendingRewind.images,
+						});
+					}}
+				/>
 				</div>
 			</div>
 		</div>

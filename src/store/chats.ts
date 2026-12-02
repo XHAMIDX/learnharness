@@ -218,11 +218,12 @@ function deleteChat(id: string): boolean {
 	}
 }
 
-/** Persist the session plan tree (plan tools call this in execute). */
-function saveTree(id: string, tree: PlanTree): void {
+/** Persist (or clear, when undefined) the session plan tree. */
+function saveTree(id: string, tree: PlanTree | undefined): void {
 	const record = getChat(id);
 	if (!record) throw new Error(`Chat not found: ${id}`);
-	record.tree = tree;
+	if (tree === undefined) delete record.tree;
+	else record.tree = tree;
 	// Deliberately does NOT bump updatedAt: tree mutations piggyback on the
 	// turn's saveMessages, and sidebar ordering shouldn't churn on tree edits.
 	writeChat(record);

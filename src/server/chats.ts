@@ -1,8 +1,11 @@
 import { abortExtraction, extractionStatuses } from "../agent/subagents/extraction.ts";
 import { isJobLive } from "../agent/subagents/aborts.ts";
+import { planTreeAtTruncateIndex, pruneOrphanedSideChats, resolveRewindSlice } from "../core/chat-rewind.ts";
 import { coverageOf } from "../core/coverage.ts";
+import { emit } from "../core/events.ts";
 import { deleteChatTraces, type ChatDeleteMode, type ChatDeletionStats } from "../core/graph-deletion.ts";
 import { titleFromPrompt } from "../core/contracts.ts";
+import { compactionInFlight } from "./compaction.ts";
 import { graphRevision } from "./graph.ts";
 import { stores } from "./stores.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
@@ -96,27 +99,34 @@ export function runningWorkBlocker(chatId: string): Extract<ChatDeleteOutcome, {
 	return null;
 }
 
+async function windDownChatExtraction(
+	chatId: string,
+): Promise<Extract<ChatDeleteOutcome, { status: 503 }> | null> {
+	if (!extractionStatuses().some((run) => run.chatId === chatId)) return null;
+	abortExtraction(chatId); // true cancellation — spend stops, nothing merges
+	const deadline = Date.now() + WIND_DOWN_TIMEOUT_MS;
+	while (extractionStatuses().some((run) => run.chatId === chatId)) {
+		if (Date.now() > deadline) {
+			return {
+				ok: false,
+				status: 503,
+				code: "extraction_winding_down",
+				error: "The session's extraction is still winding down — try again in a moment",
+			};
+		}
+		await new Promise((resolve) => setTimeout(resolve, WIND_DOWN_POLL_MS));
+	}
+	return null;
+}
+
 export async function deleteChatSession(chatId: string, mode: ChatDeleteMode): Promise<ChatDeleteOutcome> {
 	if (!stores.chatStore.getChat(chatId)) {
 		return { ok: false, status: 404, code: "not_found", error: "No such session" };
 	}
 	const blocker = runningWorkBlocker(chatId);
 	if (blocker) return blocker;
-	if (extractionStatuses().some((run) => run.chatId === chatId)) {
-		abortExtraction(chatId); // true cancellation — spend stops, nothing merges
-		const deadline = Date.now() + WIND_DOWN_TIMEOUT_MS;
-		while (extractionStatuses().some((run) => run.chatId === chatId)) {
-			if (Date.now() > deadline) {
-				return {
-					ok: false,
-					status: 503,
-					code: "extraction_winding_down",
-					error: "The session's extraction is still winding down — try again in a moment",
-				};
-			}
-			await new Promise((resolve) => setTimeout(resolve, WIND_DOWN_POLL_MS));
-		}
-	}
+	const winding = await windDownChatExtraction(chatId);
+	if (winding) return winding;
 
 	// A result wake or a worker may have started during extraction wind-down.
 	// Recheck immediately before the synchronous purge, with no await gap.
@@ -124,6 +134,98 @@ export async function deleteChatSession(chatId: string, mode: ChatDeleteMode): P
 	if (lateBlocker) return lateBlocker;
 
 	return finishChatDeletion(chatId, mode);
+}
+
+export type ChatRewindOutcome =
+	| { ok: false; status: 404; code: "not_found" | "message_not_found"; error: string }
+	| { ok: false; status: 400; code: "not_user_message"; error: string }
+	| { ok: false; status: 409; code: "turn_in_flight" | "jobs_running" | "compacting"; error: string; jobIds?: string[] }
+	| { ok: false; status: 503; code: "extraction_winding_down"; error: string }
+	| {
+			ok: true;
+			chatId: string;
+			discardedCount: number;
+			laterCount: number;
+			revertedText: string;
+			hasImages: boolean;
+			messageCount: number;
+	  };
+
+function rewindBlocker(chatId: string): Extract<ChatRewindOutcome, { status: 409 }> | null {
+	const workBlocker = runningWorkBlocker(chatId);
+	if (workBlocker) return workBlocker;
+	if (compactionInFlight(chatId)) {
+		return {
+			ok: false,
+			status: 409,
+			code: "compacting",
+			error: "Session history is compacting — try again when it finishes",
+		};
+	}
+	return null;
+}
+
+/**
+ * Truncate a session to right before `messageId` (which must be a `user`
+ * message). Preserves graph nodes, restores `record.tree` from the latest
+ * surviving `plan_init` result, and prunes orphaned `sideChats`.
+ */
+export async function rewindChatToMessage(chatId: string, messageId: string): Promise<ChatRewindOutcome> {
+	const initial = stores.chatStore.getChat(chatId);
+	if (!initial) return { ok: false, status: 404, code: "not_found", error: "No such session" };
+	const initialBlocker = rewindBlocker(chatId);
+	if (initialBlocker) return initialBlocker;
+	const initialSlice = resolveRewindSlice(initial.messages, messageId);
+	if (!initialSlice.ok) {
+		return initialSlice.reason === "missing"
+			? { ok: false, status: 404, code: "message_not_found", error: "Message not found in this session" }
+			: { ok: false, status: 400, code: "not_user_message", error: "Only learner text messages can be reverted or edited" };
+	}
+
+	const winding = await windDownChatExtraction(chatId);
+	if (winding) return winding;
+
+	// Re-read after extraction wind-down so we validate and commit against fresh state.
+	const record = stores.chatStore.getChat(chatId);
+	if (!record) return { ok: false, status: 404, code: "not_found", error: "No such session" };
+	const lateBlocker = rewindBlocker(chatId);
+	if (lateBlocker) return lateBlocker;
+	const resolved = resolveRewindSlice(record.messages, messageId);
+	if (!resolved.ok) {
+		return resolved.reason === "missing"
+			? { ok: false, status: 404, code: "message_not_found", error: "Message not found in this session" }
+			: { ok: false, status: 400, code: "not_user_message", error: "Only learner text messages can be reverted or edited" };
+	}
+	const { slice } = resolved;
+
+	discardChatDeliveries(chatId);
+	clearTurnFailure(chatId);
+	stores.chatStore.saveMessages(chatId, slice.prefix);
+	stores.chatStore.saveTree(chatId, planTreeAtTruncateIndex(slice.prefix));
+
+	let removedSideChats = 0;
+	if (record.sideChats?.length) {
+		const pruned = pruneOrphanedSideChats(record.sideChats, slice.prefix);
+		removedSideChats = pruned.removedCount;
+		if (removedSideChats > 0) {
+			sideChats.stopAll(chatId);
+			stores.chatStore.updateSideChats(chatId, (threads) => pruneOrphanedSideChats(threads, slice.prefix).threads);
+		}
+	}
+
+	emit("record-changed", { chatId });
+	emit("chats-changed", {});
+	if (removedSideChats > 0) emit("side-chats-changed", { chatId });
+
+	return {
+		ok: true,
+		chatId,
+		discardedCount: slice.discardedCount,
+		laterCount: slice.laterCount,
+		revertedText: slice.targetText,
+		hasImages: slice.targetImages.length > 0,
+		messageCount: slice.prefix.length,
+	};
 }
 
 /** Folder deletion's gates and wind-down for several sessions at once —
