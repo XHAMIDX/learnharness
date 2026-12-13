@@ -10,6 +10,7 @@ import type { LhMessage } from "../native-messages.ts";
 import type { Phase3 } from "../phases.ts";
 import type { PlanNodeStatus, PlanTree } from "./plan.ts";
 import type { EmissionStats } from "./graph.ts";
+import type { ChatPdfSourceRef } from "./pdf-store.ts";
 
 // ─── Chat records (the session store's on-disk format) ───────────────────────
 
@@ -47,6 +48,8 @@ export interface ChatRecord {
 	 * shares one thread. Every main request appends new raw exchanges across
 	 * all threads; already-recorded teacher history is never rewritten. */
 	sideChats?: SideChatThread[];
+	/** Attached/read PDF documents referenced in this session, preserved across compaction. */
+	pdfSources?: ChatPdfSourceRef[];
 	/** Schema version. Absence denotes version 1; writes stamp the current
 	 * supported version. Reads refuse records stamped newer than this build
 	 * so a downgraded app cannot rewrite an unsupported record. */
@@ -61,12 +64,26 @@ export const CURRENT_CHAT_VERSION = 2;
  * configured model means conversation work is unavailable. Choices resolve
  * when composing a turn, not midway through an active request. Background
  * worker roles use their own model resolution. */
+/** Questioning & teaching rigor preference:
+ *  - "auto" (default): automatically promotes to "expert" when studying from PDFs or graph sources, "standard" otherwise
+ *  - "expert": deep, specific, edge-case & derivation-heavy questioning
+ *  - "standard": normal paced questioning */
+export const RIGOR_MODES = ["auto", "standard", "expert"] as const;
+export type RigorMode = (typeof RIGOR_MODES)[number];
+export type ResolvedRigor = "standard" | "expert";
+
+export function isRigorMode(value: unknown): value is RigorMode {
+	return typeof value === "string" && (RIGOR_MODES as readonly string[]).includes(value);
+}
+
 export interface ChatSettings {
 	/** Explicit provider-qualified model coordinates from the host catalog. */
 	model?: { provider: string; id: string };
 	/** pi thinking level — must be in the chosen model's supported list
 	 *  (getSupportedThinkingLevels; enforced by the settings route). */
 	thinkingLevel?: ThinkingLevel;
+	/** Per-session questioning rigor override (absent = inherit global setting). */
+	rigor?: RigorMode;
 }
 
 

@@ -27,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ModelRole } from "../../../config.ts";
 import { ROLE_SLOT, modelsNotConfigured, type ModelSlotName, type ProviderKeyMissing } from "../../core/settings.ts";
-import type { ChatStore, JobStore } from "../../core/ports.ts";
+import type { ChatStore, JobStore, PdfStore } from "../../core/ports.ts";
 import { runDemoBuilder } from "./demo-builder.ts";
 import { runPdfReaderAgent } from "./pdf-reader.ts";
 import { runResearcherAgent } from "./researcher.ts";
@@ -71,6 +71,8 @@ type JobToolInput = ResearchToolInput | DemoToolInput | VisualToolInput | PdfToo
 export interface JobRunnerDeps {
 	chatStore: ChatStore;
 	jobStore: JobStore;
+	/** Optional unified PDF store — persists extracted PDF pages and Vision transcriptions. */
+	pdfStore?: PdfStore;
 	/**
 	 * Hand a finished job's steer to the session delivery registry. The
 	 * promise tracks durable marker acceptance, but the worker never waits
@@ -130,7 +132,7 @@ const KIND_ROLE: Record<BuiltinJobKind, ModelRole> = {
 };
 
 export function createJobRunner(deps: JobRunnerDeps): JobRunner {
-	const { chatStore, jobStore, deliver } = deps;
+	const { chatStore, jobStore, pdfStore, deliver } = deps;
 
 	/** Running usage totals per live job (the loop's onUsage folds here,
 	 * then writes through the job store so the poll sees progress). */
@@ -532,6 +534,16 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 				engine: model,
 				abortSignal: loop.abortSignal,
 				chatId: loop.chatId,
+				pdfStore,
+				onStored: (manifest) => {
+					chatStore.attachPdfSource?.(job.chatId, {
+						docId: manifest.docId,
+						path: manifest.paths.at(-1) ?? path,
+						title: manifest.title,
+						pageCount: manifest.pageCount,
+						attachedAt: new Date().toISOString(),
+					});
+				},
 				onUsage: (usage) => loop.onUsage(piUsageToStep(usage)),
 				onActivity: (line) => jobStore.updateJob(jobId, { activity: line }),
 			},

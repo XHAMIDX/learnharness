@@ -13,6 +13,7 @@ import type { LhMessage } from "./native-messages.ts";
 import type { PluginAgentRecord } from "./plugin-agents.ts";
 import type { PluginTaskRecord } from "./plugin-workers.ts";
 import type {
+	ChatPdfSourceRef,
 	ChatRecord,
 	ImageSnapshot,
 	ChatSettings,
@@ -21,6 +22,10 @@ import type {
 	GraphNode,
 	JobKind,
 	JobRecord,
+	PdfDocumentManifest,
+	PdfOutlineItem,
+	PdfStoredPage,
+	PdfStoredPageMeta,
 	PluginJobMetadata,
 	ExtractionRunUsage,
 	PlanTree,
@@ -95,6 +100,8 @@ export interface ChatStore {
 	 *  side-chat service announces its own changes. Not conversation
 	 *  activity — updatedAt stays put. */
 	updateSideChats(id: string, update: (threads: SideChatThread[]) => SideChatThread[]): SideChatThread[] | null;
+	/** Record an extracted PDF reference on the session (idempotent by docId + path; silent). */
+	attachPdfSource?(id: string, source: ChatPdfSourceRef): void;
 }
 
 // ─── GraphStore — the append-only evidence ledgers (data/graph) ──────────────
@@ -281,5 +288,41 @@ export interface AuthStore {
 	setAuthVar(name: string, value: string): void;
 	/** Remove one VAR if present (absent = no-op, still a silent success). */
 	deleteAuthVar(name: string): void;
+}
+
+// ─── PdfStore — unified extracted PDF pages & Vision transcriptions ──────────
+
+export interface SavePdfDocumentInput {
+	docId: string;
+	title: string;
+	sourcePath: string;
+	fileSize: number;
+	meanTextLength: number;
+	outline: PdfOutlineItem[];
+	pages: ReadonlyArray<{
+		page: number;
+		kind: PdfStoredPageMeta["kind"];
+		markdown: string;
+		textLength: number;
+		imageCount: number;
+		mathDensity: number;
+	}>;
+}
+
+export interface PdfStore {
+	/** Read a document's manifest by SHA-256 docId, or null if not stored. */
+	getManifest(docId: string): PdfDocumentManifest | null;
+	/** Find the newest stored manifest recording a given path, or null. */
+	findManifestByPath(sourcePath: string): PdfDocumentManifest | null;
+	/** List all stored PDF manifests, newest updated first. */
+	listManifests(): PdfDocumentManifest[];
+	/** Persist a deterministic extraction (merges sourcePath and preserves any existing Vision notes). */
+	saveDocument(input: SavePdfDocumentInput): PdfDocumentManifest;
+	/** Read one stored page (1-indexed), or null if unknown document/page. */
+	getPage(docId: string, page: number): PdfStoredPage | null;
+	/** Read multiple stored pages in ascending order. */
+	getPages(docId: string, pages: readonly number[]): PdfStoredPage[];
+	/** Save or update a Vision transcription for one page of a stored document. */
+	saveVisionNotes(docId: string, page: number, visionNotes: string): PdfStoredPage | null;
 }
 

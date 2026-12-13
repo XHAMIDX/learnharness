@@ -10,6 +10,7 @@ import { chatStore } from "../store/chats.ts";
 import { graphStore } from "../store/graph.ts";
 import { sourceOrganizationStore } from "../store/source-organization.ts";
 import { jobStore } from "../store/jobs.ts";
+import { pdfStore } from "../store/pdf-store.ts";
 import { settingsStore } from "../store/settings.ts";
 import { themeStore } from "../store/themes.ts";
 import { resolveSettings, type EffectiveSettings } from "../core/settings-resolution.ts";
@@ -21,6 +22,7 @@ export const stores = {
 	graphStore,
 	sourceOrganizationStore,
 	jobStore,
+	pdfStore,
 	settingsStore,
 	themeStore,
 };

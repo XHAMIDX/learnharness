@@ -6,6 +6,8 @@ import type { Usage } from "@earendil-works/pi-ai";
 import { PATHS } from "../../config.ts";
 import { APP_IDENTITY, piEngineFor, type PiEngine } from "./models.ts";
 import { effectivePromptSegments } from "./prompt-segments.ts";
+import { buildExpertRigorInstructions, buildPdfStoreInstructions } from "./prompts/rigor.ts";
+import type { ResolvedRigor } from "../core/contracts.ts";
 import {
 	askUserQuestionTool,
 	createProberTools,
@@ -60,6 +62,7 @@ export type AgentKind = "prober" | "teacher" | "practice";
  * New builtin names must join this catalog; actual turn tools are reserved too. */
 export const CONVERSATION_TOOL_NAMES = Object.freeze([
 	...QUESTION_TOOLS, ...TOGGLEABLE_TOOLS, "probe_done", "read", "ls", "find", "grep",
+	"pdf_outline", "pdf_read_pages", "pdf_text_search",
 	"plan_init", "list_sessions", "list_propositions", "problem", "conclude", sendToUserTool.name,
 ] as const);
 
@@ -84,13 +87,32 @@ export const CONVERSATION_TOOL_NAMES = Object.freeze([
  *  tests/prompt-overrides.test.ts). Overrides are a static-file read
  *  through config paths, not request state — the store import carries no
  *  chat/job machinery. */
-export function composeInstructions(kind: AgentKind, switches?: Record<string, boolean>): string {
+export interface ComposeInstructionOptions {
+	rigor?: ResolvedRigor;
+	pdfToolsEnabled?: boolean;
+	pdfSourcesText?: string | null;
+}
+
+export function composeInstructions(
+	kind: AgentKind,
+	switches?: Record<string, boolean>,
+	extra?: ComposeInstructionOptions,
+): string {
 	const segments = effectivePromptSegments(kind, switches ?? {});
-	return segments
+	const base = segments
 		.map((s) => (s.enabled ? s.overrideText! : s.sourceText))
 		.map((t) => t.trim())
-		.filter(Boolean)
-		.join("\n\n---\n\n");
+		.filter(Boolean);
+	const pdfAppendix = extra
+		? buildPdfStoreInstructions({
+				pdfToolsEnabled: extra.pdfToolsEnabled,
+				pdfSourcesText: extra.pdfSourcesText,
+			})
+		: null;
+	const rigorAppendix = extra
+		? buildExpertRigorInstructions(kind, Boolean(extra.pdfToolsEnabled), extra.rigor)
+		: null;
+	return [...base, pdfAppendix, rigorAppendix].filter((s): s is string => Boolean(s)).join("\n\n---\n\n");
 }
 
 // The switch-free source composition, cached per kind (module-load once).
@@ -148,6 +170,12 @@ export interface AgentBuildOptions {
 	 *  fresh per turn, honoring enabled overrides (switch on + file
 	 *  exists); absent → the cached pure-source composition. */
 	promptSwitches?: Record<string, boolean>;
+	/** Resolved session questioning rigor ("standard" | "expert"). */
+	rigor?: ResolvedRigor;
+	/** Rendered session PDF sources & outlines block (survives compaction). */
+	pdfSourcesText?: string | null;
+	/** Whether direct PdfStore tools (pdf_outline / pdf_read_pages / pdf_text_search) are active. */
+	pdfToolsEnabled?: boolean;
 	/** Native conversation identity: the existing persisted chat id, reused
 	 * across reconstructed prober, teacher, and practice Agents.
 	 * Debug: when set AND LH_PROVIDER_EVENTS=1, raw provider stream events
@@ -211,9 +239,15 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 	const stopper = makeQuestionStopper(kind);
 	const narrationGuard = narrationGuardApplies(kind, engine.model, opts.tools !== undefined);
 	const narrationHooks = narrationGuard ? makeNarrationGuard() : undefined;
-	const composedPrompt = opts.promptSwitches
-		? composeInstructions(kind, opts.promptSwitches)
-		: composedInstructions[kind]!;
+	const hasExtraPrompt = Boolean(opts.rigor || opts.pdfSourcesText || opts.pdfToolsEnabled);
+	const composedPrompt =
+		opts.promptSwitches || hasExtraPrompt
+			? composeInstructions(kind, opts.promptSwitches, {
+					rigor: opts.rigor,
+					pdfSourcesText: opts.pdfSourcesText,
+					pdfToolsEnabled: opts.pdfToolsEnabled,
+				})
+			: composedInstructions[kind]!;
 	const builtinPrompt = narrationGuard ? `${composedPrompt}\n\n---\n\n${SEND_TO_USER_DELIVERY_RULE}` : composedPrompt;
 	// Bind native read and preserve the kind/model-aware Claude output gate
 	// before resolving additive plugins. Explicit registries remain caller-owned.

@@ -398,11 +398,16 @@ export function buildCompactionPrompt(input: {
 	spanText: string;
 	/** The plan tree rendered (planTreeToText) or null. */
 	planTreeText: string | null;
+	/** Optional attached PDF sources & topic-to-page outlines (pdfSourcesToText). */
+	pdfSourcesText?: string | null;
 	/** The session kind (wording: tutor vs practice agent). */
 	kind: "teach" | "practice" | "probe";
 }): string {
 	const planSection =
 		input.planTreeText ?? "No plan tree exists in this session (nothing was persisted).";
+	const pdfSection = input.pdfSourcesText
+		? `\n\n## Attached PDF sources & page outlines\nReproduce the attached PDF paths, page counts, and topic-to-page outlines below verbatim, and note which specific pages/sections were already studied vs. remain:\n\n${input.pdfSourcesText}`
+		: "";
 	return `You are compacting the earlier part of a tutoring session — writing the summary your future self will read INSTEAD of that transcript. Everything before the cut is replaced by what you write; everything after stays verbatim. The learner's transcript below labels the learner as [LEARNER], the tutoring agent as [TUTOR], tool traffic as [RESULT …]/[SYSTEM NOTE].
 
 Write the summary with EXACTLY these sections, in this order:
@@ -416,7 +421,7 @@ How the session progressed: what was covered and in what order, which explanatio
 ## The plan dependency tree
 Reproduce the session's current plan tree verbatim from the structure below — do not drop nodes, edges, or statuses.
 
-${planSection}
+${planSection}${pdfSection}
 
 ## The current moment
 What is happening RIGHT NOW at the cut: any question or problem awaiting the learner's answer, any commitment the agent has made that a later turn must honor, and the immediate next step.

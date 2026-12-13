@@ -37,6 +37,7 @@ import {
 	estimateContextTokens,
 	estimateTokens,
 	newCompactionMarker,
+	pdfSourcesToText,
 	planTreeToText,
 	serializeForSummary,
 	toLlmMessages,
@@ -46,7 +47,7 @@ import {
 	type LhMarkerMessage,
 } from "../core/index.ts";
 import { emit } from "../core/events.ts";
-import type { ChatStore } from "../core/ports.ts";
+import type { ChatStore, PdfStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
@@ -101,6 +102,8 @@ export interface CompactionDeps {
 	/** Eligibility only for NEW runs; structural waits still apply. */
 	canStart?: () => boolean;
 	chatStore: ChatStore;
+	/** Optional unified PDF store — resolves full outlines for attached session PDFs. */
+	pdfStore?: PdfStore;
 	/** The chat's conversation engine — also the summarizer's. */
 	engine: PiEngine;
 	/** provider:id of the engine (usage + marker provenance). */
@@ -233,9 +236,14 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	const spanText = serializeForSummary(summaryMessages);
 	const fullSpan = priorSummary ? `[SYSTEM NOTE — prior compaction summary, still authoritative where not superseded]\n${priorSummary}\n\n${spanText}` : spanText;
 
+	const pdfSourcesText = pdfSourcesToText(
+		record.pdfSources,
+		(docId) => deps.pdfStore?.getManifest(docId) ?? null,
+	);
 	const prompt = buildCompactionPrompt({
 		spanText: fullSpan,
 		planTreeText: planTreeToText(record.tree, messages),
+		pdfSourcesText,
 		kind: deps.kind,
 	});
 
@@ -245,6 +253,12 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		const { summary, usage } = await summarize(prompt, deps.engine);
 		const trimmed = summary.trim();
 		if (!trimmed) return; // an empty summary is a refusal artifact — leave the record honest
+		const missingSourcePath =
+			pdfSourcesText &&
+			record.pdfSources?.some((src) => !trimmed.includes(src.path));
+		const finalSummary = missingSourcePath
+			? `${trimmed}\n\n## Attached PDF sources & page outlines (re-read exact pages with pdf_read_pages)\n${pdfSourcesText}`
+			: trimmed;
 
 		const firstKept = messages[cut]!;
 		const details: CompactionDetails = {
@@ -253,7 +267,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 			model: deps.modelId,
 			at: new Date().toISOString(),
 		};
-		const marker = newCompactionMarker(trimmed, details);
+		const marker = newCompactionMarker(finalSummary, details);
 		// Re-read: the learner may skip or toggle while the summary runs.
 		// The marker goes where the summarized chat ended, so the result
 		// matches compacting first and acting after (#518).

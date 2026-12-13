@@ -23,7 +23,10 @@ import { lsTool } from "./ls.ts";
 import { findTool } from "./find.ts";
 import { grepTool } from "./grep.ts";
 import { jobTools, type JobToolContext } from "./jobs.ts";
+import { createPdfStoreTools } from "./pdf-store.ts";
 import { proberGraphTools, type GraphToolContext } from "./graph.ts";
+import type { ChatPdfSourceRef } from "../../core/contracts.ts";
+import type { PdfStore } from "../../core/ports.ts";
 import { activeProblemOf } from "../../core/native-messages.ts";
 import type { LhMessage } from "../../core/native-messages.ts";
 import { concludeResult, invalidInputResult, problemResult } from "../tool-execute.ts";
@@ -33,7 +36,10 @@ import { healEncodedArguments, healToolRecord } from "./heal.ts";
 /** The record-reading context the gates need (the plan-tools idiom). */
 export interface PracticeToolContext {
 	chatId: string;
-	chatStore: { getChat(id: string): { messages: LhMessage[]; kind?: string } | null };
+	chatStore: {
+		getChat(id: string): { messages: LhMessage[]; kind?: string } | null;
+		attachPdfSource?: (id: string, source: ChatPdfSourceRef) => void;
+	};
 	/** The WHOLE-graph node list, read fresh per pose (owner round 9 — the
 	 *  mastery-trace contract): targets validate against every proposition,
 	 *  not just the session's picks, so pickless sessions and future
@@ -45,6 +51,8 @@ export interface PracticeToolContext {
 	 *  Each absent context (tests) = absent from the registry. */
 	graph?: GraphToolContext;
 	jobs?: JobToolContext;
+	/** Optional unified PDF store — adds direct pdf_outline / pdf_read_pages / pdf_text_search tools. */
+	pdfStore?: PdfStore;
 }
 
 /** TURN-SCOPED GATE STATE (the BKT incident, 2026-10-05): the gates used
@@ -214,6 +222,7 @@ export function practiceTools(ctx: PracticeToolContext, gate: PracticeGate = cre
 		grep: grepTool,
 		...(jobs?.research ? { research: jobs.research } : {}),
 		...(jobs ? { pdf: jobs.pdf! } : {}),
+		...(ctx.pdfStore ? createPdfStoreTools({ chatId: ctx.chatId, chatStore: ctx.chatStore, pdfStore: ctx.pdfStore }) : {}),
 		...(ctx.graph ? proberGraphTools(ctx.graph) : {}),
 	});
 }

@@ -13,6 +13,8 @@
 - [ExtractionRunUsage](#extractionrunusage) — supporting declaration
 - [ExtractionStageUsage](#extractionstageusage) — supporting declaration
 - [ImageSnapshot](#imagesnapshot) — supporting declaration
+- [RIGOR_MODES](#rigor_modes) — supporting declaration
+- [RigorMode](#rigormode) — supporting declaration
 - [SideChatAnchor](#sidechatanchor) — supporting declaration
 - [SideChatMessage](#sidechatmessage) — supporting declaration
 - [SideChatThread](#sidechatthread) — supporting declaration
@@ -163,11 +165,12 @@ export interface ChatRecord {
     extractions?: ExtractionRunUsage[];
     settings?: ChatSettings;
     sideChats?: SideChatThread[];
+    pdfSources?: ChatPdfSourceRef[];
     version?: number;
 }
 ```
 
-**Related types:** [ChatKind](contracts-chat.md#chatkind), [ChatSettings](contracts-chat.md#chatsettings), [ExtractionRunUsage](contracts-chat.md#extractionrunusage), [ImageSnapshot](contracts-chat.md#imagesnapshot), [LhMessage](native-messages.md#lhmessage), [PlanTree](contracts-plan.md#plantree), [SideChatThread](contracts-chat.md#sidechatthread), [TurnUsage](contracts-chat.md#turnusage).
+**Related types:** [ChatKind](contracts-chat.md#chatkind), [ChatPdfSourceRef](contracts-pdf-store.md#chatpdfsourceref), [ChatSettings](contracts-chat.md#chatsettings), [ExtractionRunUsage](contracts-chat.md#extractionrunusage), [ImageSnapshot](contracts-chat.md#imagesnapshot), [LhMessage](native-messages.md#lhmessage), [PlanTree](contracts-plan.md#plantree), [SideChatThread](contracts-chat.md#sidechatthread), [TurnUsage](contracts-chat.md#turnusage).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
@@ -183,6 +186,7 @@ export interface ChatRecord {
 - [extractions](#chatrecord-extractions)
 - [settings](#chatrecord-settings)
 - [sideChats](#chatrecord-sidechats)
+- [pdfSources](#chatrecord-pdfsources)
 - [version](#chatrecord-version)
 
 ### ChatRecord id
@@ -277,6 +281,14 @@ all threads; already-recorded teacher history is never rewritten.
 sideChats?: SideChatThread[];
 ```
 
+### ChatRecord pdfSources
+
+Attached/read PDF documents referenced in this session, preserved across compaction.
+
+```ts
+pdfSources?: ChatPdfSourceRef[];
+```
+
 ### ChatRecord version
 
 Schema version. Absence denotes version 1; writes stamp the current
@@ -291,12 +303,6 @@ version?: number;
 
 Supporting declaration used by a public type. This is not an additional runtime API or SDK helper.
 
-Per-session model and thinking choices for native conversation agents.
-Each absent field falls back independently to the strong model slot; no
-configured model means conversation work is unavailable. Choices resolve
-when composing a turn, not midway through an active request. Background
-worker roles use their own model resolution.
-
 ```ts
 export interface ChatSettings {
     model?: {
@@ -304,8 +310,11 @@ export interface ChatSettings {
         id: string;
     };
     thinkingLevel?: ThinkingLevel;
+    rigor?: RigorMode;
 }
 ```
+
+**Related types:** [RigorMode](contracts-chat.md#rigormode).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
@@ -313,6 +322,7 @@ export interface ChatSettings {
 - [model.provider](#chatsettings-modelprovider)
 - [model.id](#chatsettings-modelid)
 - [thinkingLevel](#chatsettings-thinkinglevel)
+- [rigor](#chatsettings-rigor)
 
 ### ChatSettings model
 
@@ -344,6 +354,14 @@ pi thinking level — must be in the chosen model's supported list
 
 ```ts
 thinkingLevel?: ThinkingLevel;
+```
+
+### ChatSettings rigor
+
+Per-session questioning rigor override (absent = inherit global setting).
+
+```ts
+rigor?: RigorMode;
 ```
 
 ## ChatSummary
@@ -624,6 +642,28 @@ width: number;
 ```ts
 height: number;
 ```
+
+## RIGOR_MODES
+
+Supporting declaration used by a public type. This is not an additional runtime API or SDK helper.
+
+```ts
+declare const RIGOR_MODES: readonly [
+    "auto",
+    "standard",
+    "expert"
+];
+```
+
+## RigorMode
+
+Supporting declaration used by a public type. This is not an additional runtime API or SDK helper.
+
+```ts
+export type RigorMode = (typeof RIGOR_MODES)[number];
+```
+
+**Related types:** [RIGOR_MODES](contracts-chat.md#rigor_modes).
 
 ## SideChatAnchor
 

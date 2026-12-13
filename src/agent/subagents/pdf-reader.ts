@@ -8,9 +8,23 @@ import { piEngineFor, type PiEngine, type ThinkingLevel } from "../models.ts";
 import { providerEventObserver, type ProviderEventObserver } from "../provider-events.ts";
 import { backgroundCaptureStream, createBackgroundCapture, type BackgroundCapture } from "../background-capture.ts";
 import { createWorkerRequestScope } from "../worker-request-admission.ts";
-import type { PdfResult, PdfToolInput } from "../../core/contracts.ts";
+import {
+	formatStoredPdfPageForModel,
+	type PdfDocumentManifest,
+	type PdfResult,
+	type PdfToolInput,
+} from "../../core/contracts.ts";
+import type { PdfStore } from "../../core/ports.ts";
 import { getHeadless, type HeadlessApi } from "./headless.ts";
-import { pdfExtract, pdfInfo, pdfProbe, pdfSearch, type PdfSearchHit } from "./pdf-ops.ts";
+import {
+	ensurePdfFileStored,
+	parsePageSpec,
+	pdfExtract,
+	pdfInfo,
+	pdfProbe,
+	pdfSearch,
+	searchStoredPdf,
+} from "./pdf-ops.ts";
 
 /**
  * The pdf-reader sub-agent (sources v0, 2026-09): reads a learner-provided
@@ -54,9 +68,12 @@ page spec, change the query, lower DPI. If the document genuinely cannot answer 
 say so in the brief instead of inventing content.
 
 Your FINAL assistant message is your entire deliverable — it must stand alone, in this format:
-2-6 sentences (or short sections) answering the teacher's question from the document, each
-claim cited as (p. N). End with a line "Pages consulted: N, N, …" listing every page you
-extracted or rendered.`;
+A thorough, exact technical brief answering the teacher's question from the document (including exact definitions, equations in LaTeX, assumptions, and mechanisms — never vague summaries), each claim cited as (p. N). End with a line "Pages consulted: N, N, …" listing every page you extracted or rendered.`;
+
+const VISION_STORE_INSTRUCTIONS = `
+
+PERSISTENT VISION TRANSCRIPTION:
+Whenever you call pdf_render and read equations, diagrams, tables, or scanned text visually on a page, call pdf_save_page_notes for that page BEFORE finishing. Write an exact, faithful Markdown + LaTeX transcription of the formulas, diagram structure, labels, and non-trivial text on that page so the teacher agent can later read exact page contents directly from the persistent PDF store.`;
 
 /** Rendered pages per pdf_render call — the skill renders selectively; a
  *  batch cap keeps one over-eager call from flooding the vision context. */
@@ -70,6 +87,10 @@ export interface PdfReaderOptions {
 	onUsage?: (usage: Usage) => void;
 	onActivity?: (line: string) => void;
 	headless?: HeadlessApi;
+	/** Optional unified PDF store — persists extracted pages and Vision transcriptions. */
+	pdfStore?: PdfStore;
+	/** Notifies the caller once the PDF is ingested into PdfStore (session attachment seam). */
+	onStored?: (manifest: PdfDocumentManifest) => void;
 	/** Optional assistant-turn cap; omitted = no turn-count limit. */
 	maxIterations?: number;
 	/** Debug: raw provider-event recording key (LH_PROVIDER_EVENTS=1). */
@@ -85,8 +106,11 @@ export interface PdfReaderInput extends PdfToolInput {}
  *  image-in-the-loop message) — so the declarations carry no execute.
  *  dpi/context_lines/literal carry the old zod `.default()`s as schema
  *  descriptions + loop-side ??-fills (the loop reads them via numOr). */
-export function createPdfTools(_pdfPath: string): Record<string, Tool> {
-	return {
+export function createPdfTools(
+	_pdfPath: string,
+	opts?: { enableVisionNotes?: boolean },
+): Record<string, Tool> {
+	const base: Record<string, Tool> = {
 		pdf_info: {
 			name: "pdf_info",
 			description: "Metadata + per-page triage signals for the PDF (page count, text length, image count, math density). ALWAYS call this first.",
@@ -122,10 +146,38 @@ export function createPdfTools(_pdfPath: string): Record<string, Tool> {
 			}),
 		},
 	};
+	if (opts?.enableVisionNotes) {
+		base.pdf_save_page_notes = {
+			name: "pdf_save_page_notes",
+			description:
+				"Persist a faithful Markdown + LaTeX transcription of a visually rendered page (equations, diagram labels/relationships, tables, or scanned text) into the unified PDF store so the teacher can read it verbatim on future turns.",
+			parameters: Type.Object({
+				page: Type.Integer({ minimum: 1, description: "1-based page number you rendered and inspected." }),
+				notes: Type.String({
+					minLength: 1,
+					description: "Exact Markdown + LaTeX transcription of equations, diagram details, or scanned text on this page.",
+				}),
+			}),
+		};
+	}
+	return base;
 }
 
 /** pdf_info's body (the loop's dispatch target): the triage readout. */
-async function pdfInfoText(pdfPath: string): Promise<string> {
+async function pdfInfoText(pdfPath: string, manifest?: PdfDocumentManifest | null): Promise<string> {
+	if (manifest) {
+		const lines = [
+			`File: ${pdfPath}`,
+			`Pages: ${manifest.pageCount} (mean text length/page: ${manifest.meanTextLength})`,
+			...manifest.pages.map(
+				(p) =>
+					`p${p.page}: len=${p.textLength} img=${p.imageCount} math=${p.mathDensity.toFixed(2)}${
+						p.hasVisionNotes ? " vision=yes" : ""
+					}`,
+			),
+		];
+		return lines.join("\n");
+	}
 	const info = await pdfInfo(pdfPath);
 	const lines = [
 		`File: ${info.path}`,
@@ -139,8 +191,29 @@ async function pdfInfoText(pdfPath: string): Promise<string> {
 }
 
 /** pdf_extract's body: capped text extraction with the narrow-the-spec notice. */
-async function pdfExtractText(pdfPath: string, pages: string): Promise<string> {
-	const text = await pdfExtract(pdfPath, pages);
+async function pdfExtractText(
+	pdfPath: string,
+	pages: string,
+	manifest?: PdfDocumentManifest | null,
+	pdfStore?: PdfStore,
+): Promise<string> {
+	let text: string;
+	if (manifest && pdfStore) {
+		const selected = parsePageSpec(pages, manifest.pageCount);
+		if (selected.length === 0) {
+			text = "No pages selected — page spec matched nothing.";
+		} else {
+			const metaByPage = new Map(manifest.pages.map((m) => [m.page, m]));
+			text = selected
+				.map((pageNum) => {
+					const stored = pdfStore.getPage(manifest.docId, pageNum) ?? { page: pageNum, markdown: "" };
+					return formatStoredPdfPageForModel(stored, metaByPage.get(pageNum));
+				})
+				.join("\n\n");
+		}
+	} else {
+		text = await pdfExtract(pdfPath, pages);
+	}
 	if (text.length > EXTRACT_CAP) {
 		return `${text.slice(0, EXTRACT_CAP)}\n\n[Output truncated at ${EXTRACT_CAP} chars — narrow the page spec and extract in smaller batches.]`;
 	}
@@ -187,7 +260,19 @@ export async function runPdfReaderAgent(
 	// (pdfjs paints into @napi-rs/canvas in-process) — the whole pdf-reader
 	// runs browser-free; text tools always worked without one.
 
-	const tools = createPdfTools(pdfPath);
+	let manifest: PdfDocumentManifest | null = null;
+	if (opts.pdfStore) {
+		try {
+			manifest = await ensurePdfFileStored(pdfPath, opts.pdfStore, opts.abortSignal);
+			opts.onStored?.(manifest);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return { path: pdfPath, question: input.question, brief: `PDF failed: ${msg}`, pagesRead: [], pagesConsulted: [] };
+		}
+	}
+
+	const tools = createPdfTools(pdfPath, { enableVisionNotes: Boolean(opts.pdfStore && manifest) });
+	const systemInstructions = opts.pdfStore && manifest ? `${INSTRUCTIONS}${VISION_STORE_INSTRUCTIONS}` : INSTRUCTIONS;
 	const toolDeclarations = Object.values(tools);
 	const engine = opts.engine ?? piEngineFor("pdfReader");
 	// BYOK (owner, 2026-09-22): the level rides the injected engine — no
@@ -219,7 +304,7 @@ export async function runPdfReaderAgent(
 		for (let iteration = 0; maxIterations === undefined || iteration < maxIterations; iteration++) {
 			const result = await streamOnce(
 				streamEngine,
-				INSTRUCTIONS,
+				systemInstructions,
 				messages,
 				toolDeclarations,
 				sessionId,
@@ -266,14 +351,16 @@ export async function runPdfReaderAgent(
 				try {
 					if (call.name === "pdf_info") {
 						opts.onActivity?.("pdf_info: triaging");
-						const r = await pdfInfoText(pdfPath);
+						const latestManifest = manifest && opts.pdfStore ? (opts.pdfStore.getManifest(manifest.docId) ?? manifest) : null;
+						const r = await pdfInfoText(pdfPath, latestManifest);
 						toolResults.push(toolText(call.id, call.name, String(r)));
 					} else if (call.name === "pdf_extract") {
 						const spec = String(args.pages ?? "all");
 						opts.onActivity?.(`pdf_extract: ${spec}`);
-						const r = await pdfExtractText(pdfPath, spec);
+						const latestManifest = manifest && opts.pdfStore ? (opts.pdfStore.getManifest(manifest.docId) ?? manifest) : null;
+						const r = await pdfExtractText(pdfPath, spec, latestManifest, opts.pdfStore);
 						toolResults.push(toolText(call.id, call.name, String(r)));
-						for (const p of specNumbers(spec, Infinity)) {
+						for (const p of specNumbers(spec, latestManifest?.pageCount ?? Infinity)) {
 							consulted.add(p);
 							read.add(p);
 						}
@@ -282,10 +369,10 @@ export async function runPdfReaderAgent(
 						const contextLines = numOr(args.context_lines, 3);
 						const literal = Boolean(args.literal);
 						opts.onActivity?.(`pdf_search: "${query}"`);
-						// Direct call (not the tool's execute): the loop needs the hits'
-						// pages — a hit's context lines ARE consultation, so they join
-						// the citation set (the unread-finish gate counts them).
-						const { hits } = await pdfSearch(pdfPath, query, { contextLines, literal });
+						const latestManifest = manifest && opts.pdfStore ? (opts.pdfStore.getManifest(manifest.docId) ?? manifest) : null;
+						const { hits } = latestManifest && opts.pdfStore
+							? searchStoredPdf(latestManifest, opts.pdfStore, query, { contextLines, literal })
+							: await pdfSearch(pdfPath, query, { contextLines, literal });
 						for (const h of hits) consulted.add(h.page);
 						const cap = hits.slice(0, 40);
 						const body =
@@ -294,6 +381,25 @@ export async function runPdfReaderAgent(
 								: cap.map((h) => `=== Page ${h.page}, line ${h.line} ===\n${h.context}`).join("\n") +
 									(hits.length > cap.length ? `\n\n[${hits.length - cap.length} more hits — narrow the query.]` : "");
 						toolResults.push(toolText(call.id, call.name, body));
+					} else if (call.name === "pdf_save_page_notes" && manifest && opts.pdfStore) {
+						const page = numOr(args.page, 0);
+						const notes = String(args.notes ?? "").trim();
+						if (page < 1 || page > manifest.pageCount) {
+							toolResults.push(toolText(call.id, call.name, `ERROR: page ${page} is out of range (1-${manifest.pageCount})`));
+						} else if (!notes) {
+							toolResults.push(toolText(call.id, call.name, "ERROR: notes must be non-empty"));
+						} else {
+							opts.onActivity?.(`pdf_save_page_notes: p${page}`);
+							opts.pdfStore.saveVisionNotes(manifest.docId, page, notes);
+							manifest = opts.pdfStore.getManifest(manifest.docId) ?? manifest;
+							toolResults.push(
+								toolText(
+									call.id,
+									call.name,
+									`Saved Vision transcription for page ${page} into the unified PDF store.`,
+								),
+							);
+						}
 					} else if (call.name === "pdf_render") {
 						const spec = String(args.pages ?? "1");
 						const dpi = numOr(args.dpi, 150);
@@ -381,7 +487,7 @@ export async function runPdfReaderAgent(
 function specNumbers(spec: string, cap: number): number[] {
 	// total = Infinity: bounds come from the document at execution time; the
 	// cap alone protects the batch.
-	const parts = spec.trim().toLowerCase() === "all" ? [`${cap}`] : spec.split(",");
+	const parts = spec.trim().toLowerCase() === "all" ? (Number.isFinite(cap) ? [`1-${cap}`] : []) : spec.split(",");
 	const out = new Set<number>();
 	for (const part of parts) {
 		const p = part.trim();

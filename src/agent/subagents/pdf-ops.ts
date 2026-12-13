@@ -1,6 +1,13 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	derivePdfTitle,
+	extractOutlineFromPages,
+	type PdfDocumentManifest,
+} from "../../core/contracts.ts";
+import type { PdfStore } from "../../core/ports.ts";
 import { documentToMarkdown, type PdfPage } from "./pdf-markdown.ts";
 
 /**
@@ -322,4 +329,217 @@ export function renderDir(filePath: string): string {
 		h = Math.imul(h, 0x01000193) >>> 0;
 	}
 	return path.join("/tmp", `lh-pdf-${h.toString(16).padStart(8, "0")}`);
+}
+
+// ─── Unified PDF store ingestion & search ────────────────────────────────────
+
+export function hashPdfBytes(bytes: Uint8Array): string {
+	return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * Deterministically extract all pages of a PDF once and store them in PdfStore.
+ * Deduplicates by SHA-256 content hash: if already stored, skips pdfjs parsing
+ * and preserves any Vision transcriptions previously saved on individual pages.
+ */
+export async function ingestPdfBytesToStore(
+	bytes: Uint8Array,
+	sourcePath: string,
+	pdfStore: PdfStore,
+	opts?: { maxPages?: number; signal?: AbortSignal },
+): Promise<PdfDocumentManifest> {
+	const signal = opts?.signal;
+	signal?.throwIfAborted();
+	const docId = hashPdfBytes(bytes);
+	const normalizedPath = sourcePath.trim();
+	const existing = pdfStore.getManifest(docId);
+	if (existing) {
+		if (opts?.maxPages !== undefined && existing.pageCount > opts.maxPages) {
+			throw new Error(`PDF exceeds maximum page limit (${existing.pageCount} > ${opts.maxPages})`);
+		}
+		if (!normalizedPath || existing.paths.includes(normalizedPath)) {
+			return existing;
+		}
+		// Register the additional path alias without re-running pdfjs extraction.
+		const storedPages = pdfStore.getPages(
+			docId,
+			Array.from({ length: existing.pageCount }, (_, i) => i + 1),
+		);
+		const byPage = new Map(storedPages.map((p) => [p.page, p]));
+		return pdfStore.saveDocument({
+			docId,
+			title: existing.title,
+			sourcePath: normalizedPath,
+			fileSize: existing.fileSize,
+			meanTextLength: existing.meanTextLength,
+			outline: existing.outline,
+			pages: existing.pages.map((meta) => ({
+				page: meta.page,
+				kind: meta.kind,
+				markdown: byPage.get(meta.page)?.markdown ?? "",
+				textLength: meta.textLength,
+				imageCount: meta.imageCount,
+				mathDensity: meta.mathDensity,
+			})),
+		});
+	}
+
+	const pdfjs = await loadPdfjs();
+	signal?.throwIfAborted();
+	// Copy bytes because pdfjs may detach/transfer the underlying ArrayBuffer.
+	const opened = await openPdfBytes(new Uint8Array(bytes), signal);
+	try {
+		signal?.throwIfAborted();
+		const { doc } = opened;
+		if (opts?.maxPages !== undefined && doc.numPages > opts.maxPages) {
+			throw new Error(`PDF exceeds maximum page limit (${doc.numPages} > ${opts.maxPages})`);
+		}
+		const mdPages = await documentToMarkdown(doc, undefined, signal);
+		const pagesInput: Array<{
+			page: number;
+			kind: "text" | "image-only" | "empty";
+			markdown: string;
+			textLength: number;
+			imageCount: number;
+			mathDensity: number;
+		}> = [];
+		let totalText = 0;
+
+		for (let i = 1; i <= doc.numPages; i++) {
+			signal?.throwIfAborted();
+			const page = await doc.getPage(i);
+			const content = await page.getTextContent();
+			const rawText = itemsToText(content.items as unknown[]);
+			const ops = await page.getOperatorList();
+			let imageCount = 0;
+			for (const fn of ops.fnArray) {
+				if (fn === pdfjs.OPS.paintImageXObject) imageCount++;
+			}
+			const converted = mdPages[i - 1];
+			const markdown = converted && converted.kind === "text" ? converted.markdown : "";
+			const kind = converted ? converted.kind : (imageCount > 0 ? "image-only" : "empty");
+			totalText += rawText.length;
+			pagesInput.push({
+				page: i,
+				kind,
+				markdown,
+				textLength: rawText.length,
+				imageCount,
+				mathDensity: Math.round(mathDensity(rawText) * 10000) / 10000,
+			});
+		}
+
+		const outline = extractOutlineFromPages(
+			pagesInput.map((p) => ({ page: p.page, markdown: p.markdown })),
+		);
+		const title = derivePdfTitle(normalizedPath || "document.pdf", outline);
+		const meanTextLength = Math.round(totalText / Math.max(doc.numPages, 1));
+		return pdfStore.saveDocument({
+			docId,
+			title,
+			sourcePath: normalizedPath || "document.pdf",
+			fileSize: bytes.byteLength,
+			meanTextLength,
+			outline,
+			pages: pagesInput,
+		});
+	} finally {
+		await opened.task.destroy().catch(() => {});
+	}
+}
+
+/** Ensure a local PDF file is extracted and persisted in PdfStore. */
+export async function ensurePdfFileStored(
+	resolvedPath: string,
+	pdfStore: PdfStore,
+	signal?: AbortSignal,
+): Promise<PdfDocumentManifest> {
+	const buf = await fs.readFile(resolvedPath, { signal });
+	if (buf.byteLength === 0) throw new Error("PDF file is empty");
+	return ingestPdfBytesToStore(new Uint8Array(buf), resolvedPath, pdfStore, { signal });
+}
+
+/**
+ * Persist already-converted PDF pages (from convertPdf in notes import) into
+ * PdfStore without running a second pdfjs pass.
+ */
+export function storeConvertedPdfPages(
+	bytes: Uint8Array,
+	sourcePath: string,
+	pages: readonly PdfPage[],
+	pdfStore: PdfStore,
+): PdfDocumentManifest {
+	const docId = hashPdfBytes(bytes);
+	const normalizedPath = sourcePath.trim() || "document.pdf";
+	let totalText = 0;
+	const pagesInput = pages.map((p) => {
+		const markdown = p.kind === "text" ? p.markdown : "";
+		totalText += markdown.length;
+		return {
+			page: p.number,
+			kind: p.kind,
+			markdown,
+			textLength: markdown.length,
+			imageCount: p.kind === "image-only" ? 1 : 0,
+			mathDensity: Math.round(mathDensity(markdown) * 10000) / 10000,
+		};
+	});
+	const outline = extractOutlineFromPages(
+		pagesInput.map((p) => ({ page: p.page, markdown: p.markdown })),
+	);
+	const title = derivePdfTitle(normalizedPath, outline);
+	const meanTextLength = Math.round(totalText / Math.max(pagesInput.length, 1));
+	return pdfStore.saveDocument({
+		docId,
+		title,
+		sourcePath: normalizedPath,
+		fileSize: bytes.byteLength,
+		meanTextLength,
+		outline,
+		pages: pagesInput,
+	});
+}
+
+/** Search across all stored pages of a PDF (both deterministic Markdown and Vision transcriptions). */
+export function searchStoredPdf(
+	manifest: PdfDocumentManifest,
+	pdfStore: PdfStore,
+	query: string,
+	opts?: { contextLines?: number; literal?: boolean },
+): { hits: PdfSearchHit[] } {
+	const contextLines = opts?.contextLines ?? 3;
+	let pattern: RegExp;
+	if (opts?.literal) {
+		pattern = new RegExp(escapeRegex(query), "i");
+	} else {
+		try {
+			pattern = new RegExp(query, "i");
+		} catch (err) {
+			throw new Error(`Invalid regex: ${(err as Error).message}`);
+		}
+	}
+	const hits: PdfSearchHit[] = [];
+	for (let i = 1; i <= manifest.pageCount; i++) {
+		const stored = pdfStore.getPage(manifest.docId, i);
+		if (!stored) continue;
+		const combined = [
+			stored.markdown,
+			stored.visionNotes?.trim() ? `[Vision transcription]\n${stored.visionNotes.trim()}` : "",
+		]
+			.filter(Boolean)
+			.join("\n\n");
+		if (!combined) continue;
+		const lines = combined.split("\n");
+		for (let ln = 0; ln < lines.length; ln++) {
+			if (!pattern.test(lines[ln]!)) continue;
+			const start = Math.max(0, ln - contextLines);
+			const end = Math.min(lines.length, ln + contextLines + 1);
+			const context = lines
+				.slice(start, end)
+				.map((l, j) => `${start + j === ln ? ">>>" : "   "} ${l}`)
+				.join("\n");
+			hits.push({ page: i, line: ln + 1, context });
+		}
+	}
+	return { hits };
 }

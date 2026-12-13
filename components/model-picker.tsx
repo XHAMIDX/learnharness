@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChatSettings, ModelCatalogEntry, ModelCatalogResponse, ModelsSettings, UserSettings } from "@/src/core";
+import type { ChatSettings, ModelCatalogEntry, ModelCatalogResponse, ModelsSettings, RigorMode, UserSettings } from "@/src/core";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { prettyModel } from "@/components/usage-format";
 import { ModelMenuList, ThinkingMenuList } from "@/components/settings/model-menu";
@@ -46,7 +46,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	// A successful read with no settings is a legacy session; undefined
 	// means no session record is known yet, not permission to inherit Strong.
 	const [session, setSession] = useState<{ settings?: ChatSettings }>();
-	const [open, setOpen] = useState<"model" | "thinking" | null>(null);
+	const [open, setOpen] = useState<"model" | "thinking" | "rigor" | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const containerRef = useRef<HTMLDivElement>(null);
 	const interactions = useInteractionLayers();
@@ -208,13 +208,30 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	const apply = useCallback(
 		(provider: string, id: string, level: ThinkingLevel | undefined) => {
 			if (chatId) {
-				void saveChat({ model: { provider, id }, thinkingLevel: level });
+				void saveChat({
+					...(session?.settings?.rigor ? { rigor: session.settings.rigor } : {}),
+					model: { provider, id },
+					thinkingLevel: level,
+				});
 			} else {
 				// composeSlotModel's empty-string convention: no level = unset.
 				void save(composeSlotModel(models, "strong", provider, id, level ?? ""));
 			}
 		},
-		[chatId, models, save, saveChat],
+		[chatId, models, save, saveChat, session?.settings?.rigor],
+	);
+
+	const applyRigor = useCallback(
+		(rigor: RigorMode | undefined) => {
+			if (!chatId) return;
+			const next: ChatSettings = {
+				...(session?.settings?.model ? { model: session.settings.model } : {}),
+				...(session?.settings?.thinkingLevel ? { thinkingLevel: session.settings.thinkingLevel } : {}),
+				...(rigor ? { rigor } : {}),
+			};
+			void saveChat(next);
+		},
+		[chatId, saveChat, session?.settings?.model, session?.settings?.thinkingLevel],
 	);
 
 	// Shortcut seams (keyboard wave A): ⌘K opens the model menu (the
@@ -264,11 +281,13 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	// Stale-while-revalidate on manual open too (⌘K covers the keyboard
 	// path above): the cached list shows instantly, the fresh federation
 	// swaps in when it lands.
-	const openMenu = (kind: "model" | "thinking") => {
+	const openMenu = (kind: "model" | "thinking" | "rigor") => {
 		setOpen((o) => (o === kind ? null : kind));
 		setError(null);
 		if (kind === "model") refresh();
 	};
+	const storedRigor = session?.settings?.rigor;
+	const rigorLabel = storedRigor === "expert" ? "Expert" : storedRigor === "standard" ? "Standard" : "Rigor: Auto";
 
 	return (
 		<div ref={containerRef} className="relative flex items-center gap-1.5" data-testid="model-control">
@@ -300,6 +319,15 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 					aria-expanded={open === "thinking"}
 				>{effectiveLevel === undefined ? "—" : (THINKING_LABEL[effectiveLevel] ?? effectiveLevel)}</ModelPickerPill>
 			</Hint>
+			{chatId && (
+				<Hint label="Questioning rigor (Auto promotes PDFs to Expert)" side="bottom">
+					<ModelPickerPill
+						data-testid="stats-rigor"
+						onClick={() => openMenu("rigor")}
+						aria-expanded={open === "rigor"}
+					>{rigorLabel}</ModelPickerPill>
+				</Hint>
+			)}
 
 			{/* The shared dropdown body (extracted 2026-09-20): the agent
 			    settings' slot selects and the setup dialog use the exact same
@@ -342,6 +370,41 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 						empty={catalog ? (effectiveId ? `${prettyModel(effectiveId)} has no thinking levels.` : "Pick a model first.") : "Loading…"}
 						footer="Levels this model actually supports"
 					/>
+					{error && <div className="mt-1 text-destructive">{error}</div>}
+				</MenuShell>
+			)}
+
+			{open === "rigor" && chatId && (
+				<MenuShell
+					anchorRef={containerRef}
+					testid="rigor-menu"
+					onClose={() => { setOpen(null); return "closed"; }}
+					preferredSide="up"
+					menuClass="flex w-56 flex-col gap-0.5 rounded-xl border bg-card p-2 text-xs shadow-xl"
+				>
+					{(
+						[
+							{ value: undefined, label: "Auto (PDFs → Expert)" },
+							{ value: "expert" as const, label: "Expert (Hard & specific)" },
+							{ value: "standard" as const, label: "Standard" },
+						] as const
+					).map((opt) => {
+						const active = (storedRigor ?? undefined) === opt.value;
+						return (
+							<button
+								key={opt.label}
+								type="button"
+								data-testid={`rigor-option-${opt.value ?? "auto"}`}
+								onClick={() => applyRigor(opt.value)}
+								className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-muted ${
+									active ? "bg-muted/60 text-card-foreground" : "text-card-foreground"
+								}`}
+							>
+								<span>{opt.label}</span>
+								{active && <span aria-hidden className="text-muted-foreground">✓</span>}
+							</button>
+						);
+					})}
 					{error && <div className="mt-1 text-destructive">{error}</div>}
 				</MenuShell>
 			)}

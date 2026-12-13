@@ -27,6 +27,7 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 - [contracts-graph](contracts-graph.md)
 - [contracts-jobs](contracts-jobs.md)
 - [contracts-models](contracts-models.md)
+- [contracts-pdf-store](contracts-pdf-store.md)
 - [contracts-plan](contracts-plan.md)
 - [events](events.md)
 - [native-messages](native-messages.md)
@@ -201,6 +202,8 @@ These are reachable through public data, event, inheritance or helper-type relat
 - [ExtractionRunUsage](contracts-chat.md#extractionrunusage) — `contracts-chat`
 - [ExtractionStageUsage](contracts-chat.md#extractionstageusage) — `contracts-chat`
 - [ImageSnapshot](contracts-chat.md#imagesnapshot) — `contracts-chat`
+- [RIGOR_MODES](contracts-chat.md#rigor_modes) — `contracts-chat`
+- [RigorMode](contracts-chat.md#rigormode) — `contracts-chat`
 - [SideChatAnchor](contracts-chat.md#sidechatanchor) — `contracts-chat`
 - [SideChatMessage](contracts-chat.md#sidechatmessage) — `contracts-chat`
 - [SideChatThread](contracts-chat.md#sidechatthread) — `contracts-chat`
@@ -215,6 +218,7 @@ These are reachable through public data, event, inheritance or helper-type relat
 - [ModelCatalogEntry](contracts-models.md#modelcatalogentry) — `contracts-models`
 - [RolePins](contracts-models.md#rolepins) — `contracts-models`
 - [SlotPins](contracts-models.md#slotpins) — `contracts-models`
+- [ChatPdfSourceRef](contracts-pdf-store.md#chatpdfsourceref) — `contracts-pdf-store`
 - [PlanEdge](contracts-plan.md#planedge) — `contracts-plan`
 - [PlanNode](contracts-plan.md#plannode) — `contracts-plan`
 - [PlanTree](contracts-plan.md#plantree) — `contracts-plan`
@@ -256,4 +260,4 @@ These are reachable through public data, event, inheritance or helper-type relat
 
 Standard JavaScript/DOM types (`Promise`, `AbortSignal`, `File`, `HTMLElement`, and utility types) use their standard contracts. Pi model/messages/tools and TypeBox schemas use the exact peer versions declared by the bundled SDK's `package.json`. Supply those peers when typechecking; they are development types, not permission to import private LearnHarness runtime modules.
 
-Coverage: **140 public types**, **57 supporting declarations**, **894 declared member signatures/variants**. Generation contains no build timestamps or absolute source paths.
+Coverage: **140 public types**, **60 supporting declarations**, **901 declared member signatures/variants**. Generation contains no build timestamps or absolute source paths.

@@ -73,6 +73,7 @@ import {
 	type GraphSettings,
 	type ModelSlotName,
 	type ModelsSettings,
+	type RigorMode,
 	type SearchEngineId,
 } from "@/src/core";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -205,6 +206,14 @@ export function composeWorkerRequestConcurrency(
  *  in agent/tools.ts). Pure — exported for tests. */
 export function composeQuizMechanics(agent: AgentSettings | undefined, mechanics: "choice" | "free"): AgentSettings {
 	return { ...agent, tools: { ...agent?.tools, explain: mechanics === "free" } };
+}
+
+/** Compose questioning rigor preference: "auto" clears the override (default). */
+export function composeRigor(agent: AgentSettings | undefined, rigor: RigorMode): AgentSettings {
+	const next = { ...agent };
+	if (rigor === "auto") delete next.rigor;
+	else next.rigor = rigor;
+	return next;
 }
 
 /** Compose the prober graph-tools toggle (wave 7): its own key in the
@@ -820,6 +829,23 @@ export function AgentSection({
 						</SettingsRow>
 					);
 				})()}
+				<SettingsRow
+					label="Questioning rigor"
+					hint="Auto switches to Expert (hard, source-specific, edge-case & derivation checks) whenever studying from PDFs or sources"
+					testid="rigor-row"
+				>
+					<SettingsSegmentedControl
+						label="Questioning rigor"
+						testidPrefix="rigor"
+						options={[
+							{ value: "auto", label: "Auto" },
+							{ value: "expert", label: "Expert" },
+							{ value: "standard", label: "Standard" },
+						]}
+						value={resolvedAgent.rigor}
+						onChange={(next) => onSectionChange(composeRigor(agent, next as RigorMode))}
+					/>
+				</SettingsRow>
 				{TOGGLE_TOOLS.map((id) => (
 					<SettingsRow
 						key={id}

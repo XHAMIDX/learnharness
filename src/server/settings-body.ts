@@ -13,7 +13,7 @@
 
 import path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { isHexColor, type ChatSettings } from "../core";
+import { isHexColor, isRigorMode, RIGOR_MODES, type ChatSettings } from "../core";
 import { COLOR_OVERRIDE_KEYS, isThemeId, type AppearanceColorOverrides, type ColorOverrideKey } from "../core/themes.ts";
 import type {
 	AgentSettings,
@@ -47,6 +47,7 @@ export function parseSettingsBody(body: unknown): SettingsBodyResult<ChatSetting
 	const raw = body as {
 		model?: { provider?: unknown; id?: unknown };
 		thinkingLevel?: unknown;
+		rigor?: unknown;
 	};
 	const settings: ChatSettings = {};
 	if (raw.model !== undefined) {
@@ -65,6 +66,12 @@ export function parseSettingsBody(body: unknown): SettingsBodyResult<ChatSetting
 			return { ok: false, error: "thinkingLevel must be a string" };
 		}
 		settings.thinkingLevel = raw.thinkingLevel as ThinkingLevel;
+	}
+	if (raw.rigor !== undefined) {
+		if (!isRigorMode(raw.rigor)) {
+			return { ok: false, error: `rigor must be ${RIGOR_MODES.map((m) => `"${m}"`).join(", ")}` };
+		}
+		settings.rigor = raw.rigor;
 	}
 	// Wave 7 killed the graph-context injection (owner: zero configuration
 	// beyond chat models — the prober reads its map through tools now); its
@@ -226,6 +233,12 @@ export function parseAgentSettingsBody(body: unknown): SettingsBodyResult<AgentS
 			return { ok: false, error: "fileAccess.folders must be absolute on the server filesystem (or start with ~/)" };
 		}
 		settings.fileAccess = parsed.settings;
+	}
+	if (raw.rigor !== undefined) {
+		if (!isRigorMode(raw.rigor)) {
+			return { ok: false, error: `rigor must be ${RIGOR_MODES.map((m) => `"${m}"`).join(", ")}` };
+		}
+		settings.rigor = raw.rigor;
 	}
 	return { ok: true, settings };
 }

@@ -24,8 +24,9 @@ import { lsTool } from "./tools/ls.ts";
 import { findTool } from "./tools/find.ts";
 import { grepTool } from "./tools/grep.ts";
 import { createShowImageTool } from "./tools/show-image.ts";
+import { createPdfStoreTools } from "./tools/pdf-store.ts";
 import { healToolRecord } from "./tools/heal.ts";
-import type { GraphStore } from "../core/ports.ts";
+import type { GraphStore, PdfStore } from "../core/ports.ts";
 
 export { jobTools };
 export type { ProbeDoneContext } from "./tools/probe.ts";
@@ -275,6 +276,8 @@ export interface ProberToolContext extends ProbeDoneContext {
 	 *  master switch AND the agent.graphTools toggle (settings-resolution).
 	 *  Absent = the gate is closed, no map tools (tests drive this seam). */
 	graphStore?: GraphStore;
+	/** Optional unified PDF store — registers direct pdf_outline / pdf_read_pages / pdf_text_search tools. */
+	pdfStore?: PdfStore;
 }
 
 /** The prober's tool set: probe quiz (no nodeId) + ask + the learner-fs
@@ -333,6 +336,9 @@ export function createProberTools(
 				// remains available without a search-provider key.
 				...(jobs.research ? { research: jobs.research } : {}),
 				pdf: jobs.pdf!,
+				...(ctx.pdfStore && enabled?.pdf !== false
+					? createPdfStoreTools({ chatId: ctx.chatId, chatStore: ctx.chatStore, pdfStore: ctx.pdfStore })
+					: {}),
 				// The map reader (wave 7): present only when the settings gate
 				// opened.
 				...(ctx.graphStore
@@ -399,6 +405,8 @@ export interface TeacherToolContext extends PlanToolContext {
 	spawn: (job: JobRecord, input: ResearchInput | DemoInput | VisualInput | PdfInput) => void;
 	/** Retained search-status seam; research dispatch is available keylessly. */
 	searchAvailable?: () => boolean;
+	/** Optional unified PDF store — registers direct pdf_outline / pdf_read_pages / pdf_text_search tools. */
+	pdfStore?: PdfStore;
 }
 
 /**
@@ -461,6 +469,9 @@ export function createTeacherTools(
 			show_image: createShowImageTool(ctx),
 			...planTools(ctx),
 			...jobTools({ chatId: ctx.chatId, jobStore: ctx.jobStore, spawn: ctx.spawn, searchAvailable: ctx.searchAvailable }),
+			...(ctx.pdfStore && enabled?.pdf !== false
+				? createPdfStoreTools({ chatId: ctx.chatId, chatStore: ctx.chatStore, pdfStore: ctx.pdfStore })
+				: {}),
 		},
 		withoutMechanics(enabled),
 		),

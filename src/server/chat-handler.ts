@@ -45,6 +45,8 @@ import {
 	graphToolsEnabled,
 	resolveConversationSpec,
 	resolveRoleSpec,
+	resolveSessionRigor,
+	sessionHasSourceMaterial,
 } from "../core/settings-resolution.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope, ROLE_SLOT, type ModelSlotName, type ProviderKeyMissing } from "../core/settings.ts";
 import { beginTurn, endTurn, isTurnRunning } from "./turn-liveness.ts";
@@ -75,7 +77,7 @@ import {
 	retryDrops,
 	type TurnInput,
 } from "../core/input-events.ts";
-import { steerDelivered } from "../core/contracts.ts";
+import { pdfSourcesToText, steerDelivered } from "../core/contracts.ts";
 import type {CallUsage} from "../core/contracts.ts";
 
 /**
@@ -110,6 +112,7 @@ function settlementErrorText(error: unknown): string {
 const jobRunner = createJobRunner({
 	chatStore: stores.chatStore,
 	jobStore: stores.jobStore,
+	pdfStore: stores.pdfStore,
 	deliver: deliverJobResult,
 	// BYOK (owner, 2026-09-22): job engines resolve the chain — role
 	// override → slot → NOTHING — read FRESH per job (a settings PUT
@@ -364,7 +367,27 @@ export async function handleChatInput(
 	const modelIdForCompaction = `${conversationEngine.model.provider}:${conversationEngine.model.id}`;
 	const contextWindow = catalogContextLimits().get(modelIdForCompaction);
 	const thresholdTokens = effectiveThresholdTokens(effective.compaction?.thresholdTokens, contextWindow);
-	const systemPromptTokens = Math.ceil(composeInstructions(record.kind === "practice" ? "practice" : "teacher").length / 4);
+	const preflightPdfSourcesText = pdfSourcesToText(
+		record.pdfSources,
+		(docId) => stores.pdfStore.getManifest(docId),
+	);
+	const preflightPdfToolsEnabled = record.kind === "practice" || effective.agent.tools.pdf !== false;
+	const preflightRigor = resolveSessionRigor({
+		chatRigor: record.settings?.rigor,
+		globalRigor: effective.agent.rigor,
+		hasSources: sessionHasSourceMaterial(record),
+	});
+	const systemPromptTokens = Math.ceil(
+		composeInstructions(
+			record.kind === "practice" ? "practice" : hasProbeDone(record.messages) ? "teacher" : "prober",
+			effective.agent.prompts,
+			{
+				rigor: preflightRigor,
+				pdfSourcesText: preflightPdfSourcesText,
+				pdfToolsEnabled: preflightPdfToolsEnabled,
+			},
+		).length / 4,
+	);
 	const estimateModel = effective.compaction.includeReasoning ? conversationEngine.model : undefined;
 	const fitsSideContext = (messages: readonly LhMessage[]) => {
 		const live = messages.filter((message) => (message as { role: string }).role !== "system");
@@ -386,6 +409,7 @@ export async function handleChatInput(
 	await ensureCompacted(
 		{
 			chatStore: stores.chatStore,
+			pdfStore: stores.pdfStore,
 			engine: compactionEngine,
 			canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(conversation.provider),
 			modelId: modelIdForCompaction,
@@ -725,6 +749,16 @@ export async function handleChatInput(
 		// point as the tool delta — the agent layer composes the system
 		// prompt fresh per turn, swapping in any enabled override segments.
 		promptSwitches: effective.agent.prompts,
+		rigor: resolveSessionRigor({
+			chatRigor: record.settings?.rigor,
+			globalRigor: effective.agent.rigor,
+			hasSources: sessionHasSourceMaterial({ messages: merged, pdfSources: record.pdfSources }),
+		}),
+		pdfSourcesText: pdfSourcesToText(
+			record.pdfSources,
+			(docId) => stores.pdfStore.getManifest(docId),
+		),
+		pdfToolsEnabled: record.kind === "practice" || effective.agent.tools.pdf !== false,
 	};
 	// PRACTICE BRANCH (owner design, 2026-10-04): a kind:"practice"
 	// session builds the practitioner from turn 1 — no prober→teacher
@@ -753,6 +787,7 @@ export async function handleChatInput(
 							spawn: (job, input) => void jobRunner.runJob(job.id, input),
 							searchAvailable,
 						},
+						pdfStore: stores.pdfStore,
 						...(graphToolsEnabled(effective) ? { graph: { chatStore: stores.chatStore, graphStore: stores.graphStore } } : {}),
 					},
 					agentOpts,
@@ -763,6 +798,7 @@ export async function handleChatInput(
 						chatId,
 						chatStore: stores.chatStore,
 						jobStore: stores.jobStore,
+						pdfStore: stores.pdfStore,
 						spawn: (job, input) => void jobRunner.runJob(job.id, input),
 						// The registry drop's signal (2026-09-20): no live engine
 						// = no research tool in the teacher's registry.
@@ -779,6 +815,7 @@ export async function handleChatInput(
 						// dispatch (owner ruling — phase-omnipresent), so its ctx
 						// needs the same job wiring as the teacher's.
 						jobStore: stores.jobStore,
+						pdfStore: stores.pdfStore,
 						spawn: (job, input) => void jobRunner.runJob(job.id, input),
 						searchAvailable,
 						// The map reader (wave 7): the prober reads the learner's
@@ -934,6 +971,7 @@ export async function handleChatInput(
 						if (!freshRecord) return null;
 						return {
 							chatStore: stores.chatStore,
+							pdfStore: stores.pdfStore,
 							engine: kickEngine,
 							canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
 							modelId: kickModelId,
@@ -943,7 +981,24 @@ export async function handleChatInput(
 								fresh.compaction?.thresholdTokens,
 								catalogContextLimits().get(kickModelId),
 							),
-							systemPromptTokens: Math.ceil(composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher").length / 4),
+							systemPromptTokens: Math.ceil(
+								composeInstructions(
+									freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teacher" : "prober",
+									fresh.agent.prompts,
+									{
+										rigor: resolveSessionRigor({
+											chatRigor: freshRecord.settings?.rigor,
+											globalRigor: fresh.agent.rigor,
+											hasSources: sessionHasSourceMaterial(freshRecord),
+										}),
+										pdfSourcesText: pdfSourcesToText(
+											freshRecord.pdfSources,
+											(docId) => stores.pdfStore.getManifest(docId),
+										),
+										pdfToolsEnabled: freshRecord.kind === "practice" || fresh.agent.tools.pdf !== false,
+									},
+								).length / 4,
+							),
 						};
 					}, chatId);
 			},

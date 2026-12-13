@@ -24,7 +24,8 @@
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelRole } from "../../config.ts";
-import type { ChatSettings } from "./contracts/chat.ts";
+import type { ChatRecord, ChatSettings, ResolvedRigor, RigorMode } from "./contracts/chat.ts";
+import type { LhMarkerMessage } from "./native-messages.ts";
 import type { SearchEngineId } from "./search.ts";
 import {
 	BACKGROUND_MODEL_ROLES,
@@ -84,6 +85,7 @@ export interface EffectiveSettings {
 	dictation: Required<DictationSettings>;
 	agent: {
 		workerRequestConcurrency: number;
+		rigor: RigorMode;
 		models: Record<BackgroundModelRole, EffectiveModelSpec | undefined>;
 		/** Delta map as stored — consumers resolve absent key → enabled. */
 		tools: Record<string, boolean>;
@@ -211,6 +213,7 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 		},
 		agent: {
 			workerRequestConcurrency: agent.workerRequestConcurrency ?? FACTORY_SETTINGS.agent.workerRequestConcurrency,
+			rigor: agent.rigor ?? FACTORY_SETTINGS.agent.rigor,
 			models,
 			tools: agent.tools ?? {},
 			prompts: agent.prompts ?? {},
@@ -298,6 +301,60 @@ export function graphToolsEnabled(effective: {
 	agent: { graphTools: { enabled?: boolean } };
 }): boolean {
 	return effective.graph.enabled && (effective.agent.graphTools.enabled ?? true);
+}
+
+/** Whether a session references any PDF or Knowledge Graph source material. */
+export function sessionHasSourceMaterial(record: Pick<ChatRecord, "messages" | "pdfSources">): boolean {
+	if ((record.pdfSources?.length ?? 0) > 0) return true;
+	for (const m of record.messages) {
+		if (m.role === "custom") {
+			const marker = m as LhMarkerMessage;
+			if (marker.customType === "graph-context") return true;
+			if (
+				marker.customType === "subagent-steer" &&
+				(marker.details as { kind?: unknown } | null)?.kind === "pdf"
+			) {
+				return true;
+			}
+		} else if (m.role === "assistant" && Array.isArray(m.content)) {
+			for (const block of m.content) {
+				if (
+					block.type === "toolCall" &&
+					(block.name === "pdf" ||
+						block.name === "pdf_outline" ||
+						block.name === "pdf_read_pages" ||
+						block.name === "pdf_text_search")
+				) {
+					return true;
+				}
+			}
+		} else if (m.role === "user") {
+			const text =
+				typeof m.content === "string"
+					? m.content
+					: Array.isArray(m.content)
+						? m.content
+								.map((b) => (typeof b === "object" && b && "text" in b && typeof b.text === "string" ? b.text : ""))
+								.join("\n")
+						: "";
+			if (/\.pdf(?:["')\s]|$)/i.test(text)) return true;
+		}
+	}
+	return false;
+}
+
+/** Resolve effective session questioning rigor ("standard" | "expert").
+ *  Per-session choice overrides global choice; "auto" promotes to "expert"
+ *  whenever the session has PDFs or Knowledge Graph source material. */
+export function resolveSessionRigor(input: {
+	chatRigor?: RigorMode;
+	globalRigor?: RigorMode;
+	hasSources: boolean;
+}): ResolvedRigor {
+	const mode = input.chatRigor ?? input.globalRigor ?? "auto";
+	if (mode === "expert") return "expert";
+	if (mode === "standard") return "standard";
+	return input.hasSources ? "expert" : "standard";
 }
 
 
